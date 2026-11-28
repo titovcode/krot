@@ -548,6 +548,38 @@ function ensureModuleActionsLoaded() {
     });
 }
 
+// How long the first table paint may wait for the Hub catalog. The catalog is
+// already resolved on a warm router (the backend caches it in /tmp), so the cap
+// only matters when a cold cache would otherwise stall the page; in that case
+// the label is corrected by refreshRuleActionBadges() once the data arrives.
+const MODULE_ACTIONS_PAINT_TIMEOUT = 1500;
+
+function ensureModuleActionsLoadedWithin(timeout) {
+  if (actionProvidersAvailabilityState.moduleActionsLoaded) {
+    return Promise.resolve(getModuleActions());
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+
+    const finish = () => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      resolve(getModuleActions());
+    };
+
+    const timer = window.setTimeout(finish, timeout);
+
+    ensureModuleActionsLoaded().then(() => {
+      window.clearTimeout(timer);
+      finish();
+    });
+  });
+}
+
 function getModuleActionById(action) {
   const normalized = `${action || ""}`;
 
@@ -840,6 +872,35 @@ function getRuleActionDisplayValue(section_id) {
 
 function getRuleActionDisplayMarkup(section_id) {
   return getRuleActionDisplayValue(section_id);
+}
+
+// Module-provided actions (e.g. `xray`) render their Hub label instead of the
+// raw action id. The Hub listing arrives after the first table paint, so the
+// label is re-applied to already rendered rows once it is known.
+function refreshRuleActionBadges() {
+  document.querySelectorAll('[data-name="_action_display"]').forEach((node) => {
+    const row = node.closest("[data-section-id]");
+
+    if (!row) {
+      return;
+    }
+
+    const badge = node.querySelector(".ifacebadge");
+
+    if (!badge) {
+      // The badge itself is created by the view's table post-processing, which
+      // reads the module-aware label on its own.
+      return;
+    }
+
+    const label = getRuleActionDisplayMarkup(
+      row.getAttribute("data-section-id"),
+    );
+
+    if (badge.textContent !== label) {
+      badge.textContent = label;
+    }
+  });
 }
 
 function populateActionOptionValues(option) {
@@ -2929,7 +2990,14 @@ function createSectionContent(section) {
   o.modalonly = false;
   o.rawhtml = true;
   o.load = function () {
-    return ensureActionProvidersAvailabilityLoaded();
+    // The action label of a module-backed action (`xray` -> `Xray — Xray JSON`)
+    // comes from the Hub catalog. Waiting for it here means the very first table
+    // paint already shows the real label instead of the raw action id, while the
+    // short cap keeps a cold-cache GitHub lookup from holding the page.
+    return Promise.all([
+      ensureActionProvidersAvailabilityLoaded(),
+      ensureModuleActionsLoadedWithin(MODULE_ACTIONS_PAINT_TIMEOUT),
+    ]);
   };
   o.cfgvalue = function (section_id) {
     return getRuleActionDisplayMarkup(section_id);
@@ -3313,27 +3381,18 @@ function createSectionContent(section) {
   //     options are also added to the main section so `cloneOptions()` copies
   //     them into subsequently opened modals and table rendering stays stable.
   ensureModuleConfigOptions(section);
-  window.setTimeout(() => {
-    ensureModuleActionsLoaded().then(() => {
-      section.children.forEach((option) => {
-        if (option.option === "action") {
-          populateActionOptionValues(option);
-        }
-      });
-      ensureModuleConfigOptions(section);
-      document
-        .querySelectorAll('[data-name="_action_display"]')
-        .forEach((node) => {
-          const row = node.closest("[data-section-id]");
-          const badge = node.querySelector(".ifacebadge");
-          if (row && badge) {
-            badge.textContent = getRuleActionDisplayMarkup(
-              row.getAttribute("data-section-id"),
-            );
-          }
-        });
+  // The Hub catalog may still have been unavailable when the table painted
+  // (cold cache, capped wait). Correct the already rendered labels as soon as
+  // it resolves instead of polling on a fixed delay.
+  ensureModuleActionsLoaded().then(() => {
+    section.children.forEach((option) => {
+      if (option.option === "action") {
+        populateActionOptionValues(option);
+      }
     });
-  }, 3000);
+    ensureModuleConfigOptions(section);
+    refreshRuleActionBadges();
+  });
 
   section.addModalOptions = function (modalSection, _section_id, _ev) {
     return ensureModuleActionsLoaded().then(() => {

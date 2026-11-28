@@ -6200,21 +6200,29 @@ sidecar_rule_local_port() {
 }
 
 # Probe one sidecar rule end to end through its own SOCKS port. Any HTTP answer
-# counts as alive: the point is that the chain routes, not which page loaded.
+# from either independent endpoint counts as alive: one blocked test site must
+# not make an otherwise working tunnel look dead.
 sidecar_rule_probe() {
     local port="$1"
-    local answer
+    local test_url answer
 
     command -v curl > /dev/null 2>&1 || return 0
 
-    answer="$(curl -s -o /dev/null -w '%{http_code}' \
-        --max-time 10 --socks5-hostname "127.0.0.1:$port" \
-        https://www.gstatic.com/generate_204 2> /dev/null)"
+    for test_url in \
+        https://www.gstatic.com/generate_204 \
+        https://cp.cloudflare.com/generate_204
+    do
+        answer="$(curl -s -o /dev/null -w '%{http_code}' \
+            --max-time 10 --socks5-hostname "127.0.0.1:$port" \
+            "$test_url" 2> /dev/null)"
 
-    case "$answer" in
-    '' | *[!0-9]*) return 1 ;;
-    esac
-    [ "$answer" != "000" ]
+        case "$answer" in
+        '' | *[!0-9]*) continue ;;
+        esac
+        [ "$answer" = "000" ] || return 0
+    done
+
+    return 1
 }
 
 sidecar_watchdog_state_file() {
@@ -11968,7 +11976,21 @@ show_config() {
     # never masks — or as a multi-line value whose closing quote sits alone on
     # the last line. Mask the option line, then skip the rest of a multi-line
     # value until the line that ends the quote.
-    local module_option masked_config
+    local module_option masked_config module_option_names
+    # This command runs on the LuCI page's critical path and only needs the
+    # option *names* to mask them. Resolving the Hub catalog there used to
+    # download it synchronously (5s on a cold cache), which pushed the export
+    # past the RPC timeout and left the page at "Loading view...". In offline
+    # mode the helper uses the persisted listing and never the network.
+    local hub_offline_saved="${HUB_OFFLINE:-0}"
+    HUB_OFFLINE=1
+    # Belt and braces: every module-declared rule config is a complete JSON
+    # document (module.json actions[].config.option, e.g. xray_json) and those
+    # carry server addresses, passwords and keys. Mask any *_json option even
+    # when the catalog is unavailable, so a missing listing can never leak a
+    # credential into the exported config.
+    module_option_names="$(module_config_option_names)
+$(grep -o "option [A-Za-z0-9_]*_json " "$tmp_config" 2> /dev/null | sed 's/^option //; s/ $//' | sort -u)"
     while read -r module_option; do
         case "$module_option" in
         '' | *[!A-Za-z0-9_-]*)
@@ -11996,8 +12018,9 @@ show_config() {
             rm -f "$masked_config"
         fi
     done <<EOF
-$(module_config_option_names)
+$module_option_names
 EOF
+    HUB_OFFLINE="$hub_offline_saved"
 
     cat "$tmp_config"
     rm -f "$tmp_config"

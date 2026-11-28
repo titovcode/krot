@@ -6,6 +6,13 @@
 # hub_refresh_modules_cache() rewrites it after install/remove.
 HUB_CACHE_FILE="/tmp/krot-hub-modules.json"
 HUB_CACHE_MAX_AGE=3600
+# Persistent copy of the last successful Hub listing. /tmp dies on reboot and
+# the listing needs the uplink, so a router that reboots before its uplink is
+# up has no catalog at all. Code that runs on a latency-critical path (the
+# config export behind show_config) must never wait for the network, so it
+# reads this copy instead — the module-declared option names it carries are
+# what keeps module secrets masked in the exported config.
+HUB_CACHE_PERSIST_FILE="${HUB_CACHE_PERSIST_FILE:-/etc/krot/hub-modules.json}"
 
 UPDATES_TMP_DIR=""
 UPDATES_TARGET_ARCH=""
@@ -2574,9 +2581,37 @@ hub_cache_write() {
     local tmp
     tmp="$(mktemp "$HUB_CACHE_FILE.XXXXXX" 2>/dev/null)" || {
         printf '%s\n' "$1" > "$HUB_CACHE_FILE" 2> /dev/null || true
+        hub_cache_persist_write "$1"
         return 0
     }
     printf '%s\n' "$1" > "$tmp" 2> /dev/null && mv "$tmp" "$HUB_CACHE_FILE" 2> /dev/null || rm -f "$tmp"
+    hub_cache_persist_write "$1"
+}
+
+# Keep a copy of the last good listing outside /tmp. The in-memory cache is
+# lost on reboot, and the moments right after a reboot are exactly when the
+# uplink is still down and the listing cannot be fetched. Callers that must
+# answer instantly (the config export behind show_config) read this copy
+# instead of waiting for the network.
+hub_cache_persist_write() {
+    local target="${HUB_CACHE_PERSIST_FILE:-}"
+    local dir tmp
+
+    [ -n "$1" ] && [ -n "$target" ] || return 0
+    # Never persist an empty listing for the same reason it is never cached.
+    case "$1" in
+    "[]") return 0 ;;
+    esac
+
+    dir="$(dirname "$target")"
+    mkdir -p "$dir" 2> /dev/null || return 0
+    tmp="$(mktemp "$target.XXXXXX" 2> /dev/null)" || return 0
+    if printf '%s\n' "$1" > "$tmp" 2> /dev/null; then
+        chmod 0644 "$tmp" 2> /dev/null || true
+        mv -f "$tmp" "$target" 2> /dev/null || rm -f "$tmp"
+    else
+        rm -f "$tmp"
+    fi
 }
 
 # Echo the cached listing when it is still fresh, otherwise nothing. Cache
@@ -2597,6 +2632,18 @@ hub_cache_read() {
 
 hub_cache_mtime() {
     date -r "$HUB_CACHE_FILE" +%s 2> /dev/null || echo 0
+}
+
+# Seed the in-memory cache from the persistent copy. Only used when the caller
+# set HUB_OFFLINE=1 (a latency-critical path that must never wait for the
+# network) and no /tmp cache exists yet, which is exactly the state right after
+# a reboot.
+hub_cache_seed_offline() {
+    [ "${HUB_OFFLINE:-0}" = "1" ] || return 0
+    [ -s "$HUB_CACHE_FILE" ] && return 0
+    [ -n "${HUB_CACHE_PERSIST_FILE:-}" ] && [ -s "$HUB_CACHE_PERSIST_FILE" ] || return 1
+    cp "$HUB_CACHE_PERSIST_FILE" "$HUB_CACHE_FILE" 2> /dev/null || return 1
+    return 0
 }
 
 hub_refresh_modules_cache() {
@@ -2708,13 +2755,23 @@ hub_module_config_options() {
 }
 
 _hub_module_config_options() {
-    local cache_file="${1:-/tmp/krot-hub-modules.json}"
+    local default_cache="${HUB_CACHE_FILE:-/tmp/krot-hub-modules.json}"
+    local cache_file="${1:-$default_cache}"
     local helper
 
     if [ ! -s "$cache_file" ]; then
-        # hub_refresh_modules_cache always writes the standard path, so a
-        # caller-provided cache is regenerated directly.
-        if [ "$cache_file" = "/tmp/krot-hub-modules.json" ]; then
+        # HUB_OFFLINE marks a path that must answer immediately (the config
+        # export behind show_config). Use the persisted listing when there is
+        # one and never touch the network: waiting here is what pushed the
+        # LuCI page past its RPC timeout, and the export only needs the option
+        # names so module secrets stay masked.
+        if [ "${HUB_OFFLINE:-0}" = "1" ]; then
+            if [ "$cache_file" = "$default_cache" ]; then
+                # A failed seed is not an error: with no persisted listing the
+                # caller simply declares no module options.
+                hub_cache_seed_offline || true
+            fi
+        elif [ "$cache_file" = "$default_cache" ]; then
             hub_refresh_modules_cache
         else
             hub_get_modules > "$cache_file" 2>/dev/null || true
@@ -2746,11 +2803,22 @@ hub_module_action_outbounds() {
 }
 
 _hub_module_action_outbounds() {
-    local cache_file="${1:-/tmp/krot-hub-modules.json}"
+    local default_cache="${HUB_CACHE_FILE:-/tmp/krot-hub-modules.json}"
+    local cache_file="${1:-$default_cache}"
     local helper
 
     if [ ! -s "$cache_file" ]; then
-        if [ "$cache_file" = "/tmp/krot-hub-modules.json" ]; then
+        # Same rule as _hub_module_config_options: an offline caller uses the
+        # persisted listing and never waits for the network. A missing outbound
+        # is survivable (the rule then carries its own outbound_json), while a
+        # multi-second stall is not.
+        if [ "${HUB_OFFLINE:-0}" = "1" ]; then
+            if [ "$cache_file" = "$default_cache" ]; then
+                # A failed seed is not an error: with no persisted listing the
+                # caller simply resolves no module outbound.
+                hub_cache_seed_offline || true
+            fi
+        elif [ "$cache_file" = "$default_cache" ]; then
             hub_refresh_modules_cache
         else
             hub_get_modules > "$cache_file" 2>/dev/null || true

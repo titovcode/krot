@@ -567,6 +567,32 @@ function configureGridSection(sectionRef, type, title, addTitle) {
   }.bind(sectionRef);
 }
 
+function normalizeRuleSourceValues(value) {
+  const values = Array.isArray(value) ? value : value == null ? [] : [value];
+  return values.map((item) => `${item}`.trim()).filter(Boolean);
+}
+
+function getRuleSourceValues(sectionId) {
+  return normalizeRuleSourceValues(
+    uci.get(UCI_PACKAGE, sectionId, 'source_ip_cidr'),
+  );
+}
+
+function createRuleSourceBadge(sectionId) {
+  const values = getRuleSourceValues(sectionId);
+  if (!values.length) return null;
+
+  const badge = document.createElement('span');
+  badge.className = 'ifacebadge krot-rule-source-badge';
+  // Deliberately minimal: the chip only marks that the rule is restricted to
+  // explicit source addresses, the addresses themselves live in the tooltip.
+  badge.style.cssText =
+    'font-size:.7em;font-weight:normal;opacity:.7;white-space:nowrap;padding:0 4px;line-height:1.6;';
+  badge.textContent = _('Source');
+  badge.title = `${_('Source IPs')}: ${values.join(', ')}`;
+  return badge;
+}
+
 function addNameColumnWithDrag(sectionEl) {
   if (!sectionEl || sectionEl.dataset.nameColumnAdded) return;
   sectionEl.dataset.nameColumnAdded = '1';
@@ -620,6 +646,14 @@ function addNameColumnWithDrag(sectionEl) {
     const nameSpan = document.createElement('span');
     nameSpan.textContent = sectionName;
     nameTd.appendChild(nameSpan);
+
+    // Restricted rules get a tiny Source chip next to their name; the actual
+    // addresses stay in the tooltip so the name column keeps its width.
+    const sourceBadge = createRuleSourceBadge(sectionId);
+    if (sourceBadge) {
+      sourceBadge.style.marginLeft = '6px';
+      nameTd.appendChild(sourceBadge);
+    }
 
     trEl.insertBefore(nameTd, trEl.firstChild);
 
